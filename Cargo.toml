@@ -7,7 +7,6 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# All crates come from crates.io under their exact names. Check new ones with scripts/audit-deps.sh.
 smithay-client-toolkit = { version = "0.21", default-features = false }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
