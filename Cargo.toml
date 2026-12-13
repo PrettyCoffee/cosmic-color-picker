@@ -1,0 +1,21 @@
+[package]
+name = "cosmic-color-picker"
+version = "0.1.0"
+edition = "2024"
+description = "Screen color picker for the COSMIC desktop (Wayland)"
+license = "MIT"
+publish = false
+
+[dependencies]
+# All crates come from crates.io under their exact names. Check new ones with scripts/audit-deps.sh.
+smithay-client-toolkit = { version = "0.21", default-features = false }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+libc = "0.2"
+anyhow = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
