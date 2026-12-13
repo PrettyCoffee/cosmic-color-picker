@@ -45,3 +45,19 @@ cargo clippy --locked --all-targets -- -D warnings
 
 - **14-day waiting period:** `.cargo/config.toml` sets Cargo's `registry.global-min-publish-age = "14 days"`. When Cargo picks versions (`cargo update`, adding a dependency), it skips anything published less than 14 days ago, because brand-new releases are where compromised packages usually land. To bypass it once on purpose, set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
 - **Audit:** run `cargo deny --locked check` before the first build and after every `cargo update`. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and is configured in `deny.toml`. It fails on known vulnerabilities, unsound code, unmaintained or yanked crates, licenses outside the allowlist, and crates from anywhere but crates.io. It keeps its copy of the RustSec advisory database in `target/advisory-dbs`.
+
+### CI and releases
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and on every pull request:
+
+- **Checks:** formatting, clippy, tests and a release build. It also checks that the binary links no system Wayland or xkbcommon library.
+- **Dependency audit:** `cargo deny --locked check`. It also runs daily, to catch new advisories for crates already in use.
+
+Third-party actions are pinned to exact release versions. Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for crates and actions. Like the local setting, it waits 14 days after a release.
+
+To publish a release:
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. Tag and push it, e.g. `git tag v0.1.1 && git push origin v0.1.1`.
+
+After the checks and the audit pass, the workflow publishes a GitHub Release. It contains `cosmic-color-picker-<tag>-x86_64-linux.tar.gz` (only the binary) and a `.sha256` checksum. Verify a download with `sha256sum -c <file>.sha256`. The tag must match the `Cargo.toml` version, or the release is refused.
