@@ -7,6 +7,8 @@ A screen color picker for the COSMIC desktop (Pop!_OS, Wayland). It is a single 
 
 When you run it, every monitor freezes and a round magnifier follows the pointer. The magnifier shows a pixel grid, and the hovered pixel is outlined with its color in the outer ring.
 
+- **Move slowly** to hit single pixels: the magnifier then moves at a quarter of the pointer speed. Fast movements are not slowed down.
+- **Scroll** to zoom in or out. Zooming in also makes slow movements finer. Every pick starts at the default zoom.
 - **Left click** copies the color as `#RRGGBB` and shows a "Color copied" notification.
 - **Escape** or **right click** cancels without copying.
 
@@ -38,6 +40,8 @@ COSMIC Settings → Input devices → Keyboard → View and customize shortcuts 
 ## Requirements
 
 The compositor must support `wlr-layer-shell`, `ext-image-copy-capture-v1` and `wp-viewporter`. COSMIC (`cosmic-comp`) supports all three. Notifications go to whichever notification service is running (on COSMIC, `cosmic-notifications`). Do Not Disturb hides them; the copy still works.
+
+The slowdown needs `relative-pointer-unstable-v1`, which COSMIC also supports. Without it, the magnifier follows the pointer at normal speed.
 
 The tray icon needs a panel with a system tray (on COSMIC, the "Notifications Tray" applet). Without one there is no icon, but the copy still works.
 

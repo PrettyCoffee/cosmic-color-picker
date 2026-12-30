@@ -21,6 +21,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        relative_pointer::{RelativeMotionEvent, RelativePointerHandler, RelativePointerState},
     },
     shell::{
         WaylandSurface,
@@ -51,14 +52,18 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
-use wayland_protocols::wp::viewporter::client::{
-    wp_viewport::{self, WpViewport},
-    wp_viewporter::{self, WpViewporter},
+use wayland_protocols::wp::{
+    relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1,
+    viewporter::client::{
+        wp_viewport::{self, WpViewport},
+        wp_viewporter::{self, WpViewporter},
+    },
 };
 
 use crate::clipboard;
 use crate::color::format_hex;
 use crate::magnifier::{self, Clip, Geometry};
+use crate::motion::{self, ScrollSteps, Slowdown};
 use crate::screens::{self, Rect, Screen};
 
 /// Linux input event codes (linux/input-event-codes.h).
@@ -86,19 +91,32 @@ pub struct App {
     layer_shell: LayerShell,
     data_device_manager: DataDeviceManagerState,
     viewporter: WpViewporter,
+    relative_pointer_state: RelativePointerState,
 
     /// One per monitor, in the same order as `overlays`.
     pub screens: Vec<Screen>,
     overlays: Vec<Overlay>,
 
     pointer: Option<WlPointer>,
+    /// Reports how far the pointer moved. `None` if the compositor doesn't
+    /// support it; then the magnifier follows the pointer position.
+    relative_pointer: Option<ZwpRelativePointerV1>,
     keyboard: Option<WlKeyboard>,
     data_device: Option<DataDevice>,
 
-    /// Index of the monitor under the pointer.
+    /// Index of the monitor under the center of the magnifier.
     hovered: Option<usize>,
-    /// Pointer position on the hovered monitor, in surface-local logical pixels.
+    /// Center of the magnifier on the hovered monitor, in surface-local
+    /// logical pixels. Because slow movements are damped, the (hidden) pointer
+    /// can be somewhere else.
     pointer_pos: (f64, f64),
+    /// The last monitor and position of the hidden pointer the compositor told us.
+    reported_pos: Option<(usize, (f64, f64))>,
+    /// The magnifier already moved by a relative movement in this pointer frame.
+    moved_relative: bool,
+    slowdown: Slowdown,
+    scroll: ScrollSteps,
+    zoom: usize,
     needs_redraw: bool,
     frame_pending: bool,
     last_draw: Instant,
@@ -158,15 +176,22 @@ impl App {
             viewporter: globals
                 .bind(qh, 1..=1, ViewporterData)
                 .context("wp_viewporter is missing")?,
+            relative_pointer_state: RelativePointerState::bind(globals, qh),
             compositor,
             subcompositor,
             screens: Vec::new(),
             overlays: Vec::new(),
             pointer: None,
+            relative_pointer: None,
             keyboard: None,
             data_device: None,
             hovered: None,
             pointer_pos: (0.0, 0.0),
+            reported_pos: None,
+            moved_relative: false,
+            slowdown: Slowdown::default(),
+            scroll: ScrollSteps::default(),
+            zoom: magnifier::DEFAULT_ZOOM,
             needs_redraw: false,
             frame_pending: false,
             last_draw: Instant::now(),
@@ -275,7 +300,7 @@ impl App {
             magnifier.set_input_region(Some(empty.wl_region()));
             let magnifier_viewport = self.viewporter.get_viewport(&magnifier, qh, ViewporterData);
 
-            let geometry = Geometry::for_scale(self.screens[index].scale_x());
+            let geometry = Geometry::new(self.screens[index].scale_x(), self.zoom);
             let magnifier_pool =
                 SlotPool::new((geometry.side * geometry.side * 4) as usize * 2, &self.shm)
                     .context("allocating magnifier buffers")?;
@@ -353,6 +378,47 @@ impl App {
         if self.overlays.is_empty() {
             self.finish(Outcome::Cancelled);
         }
+    }
+
+    /// Puts the center of the magnifier at `position` on monitor `index`.
+    fn jump_to(&mut self, qh: &QueueHandle<App>, index: usize, position: (f64, f64)) {
+        self.hovered = Some(index);
+        self.pointer_pos = position;
+        self.request_redraw(qh);
+    }
+
+    /// Handles a pointer position from the compositor. Usually the magnifier
+    /// ignores it and goes by relative movements. It follows the position at
+    /// the start, and for devices that only report positions, like tablets.
+    fn pointer_reported(
+        &mut self,
+        qh: &QueueHandle<App>,
+        index: usize,
+        position: (f64, f64),
+        moved_relative: bool,
+    ) {
+        let reported = Some((index, position));
+        let previous = std::mem::replace(&mut self.reported_pos, reported);
+        // The compositor may repeat a position without any movement. Following
+        // it would make the magnifier jump back to the hidden pointer.
+        let moved_absolute = !moved_relative && previous != reported;
+        if previous.is_none() || self.hovered.is_none() || moved_absolute {
+            self.jump_to(qh, index, position);
+        }
+    }
+
+    /// Zooms by `steps` levels; positive zooms in.
+    fn zoom_by(&mut self, qh: &QueueHandle<App>, steps: i32) {
+        let zoom = magnifier::zoom_by(self.zoom, steps);
+        if zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        // The buffers still fit: zooming doesn't change the size of the magnifier.
+        for (overlay, screen) in self.overlays.iter_mut().zip(&self.screens) {
+            overlay.geometry = Geometry::new(screen.scale_x(), zoom);
+        }
+        self.request_redraw(qh);
     }
 
     fn request_redraw(&mut self, qh: &QueueHandle<App>) {
@@ -473,7 +539,7 @@ impl App {
         overlay._background = Some((pool, buffer));
 
         // The scale may differ from the first guess; resize the magnifier to match.
-        let geometry = Geometry::for_scale(screen.scale_x());
+        let geometry = Geometry::new(screen.scale_x(), self.zoom);
         if geometry != overlay.geometry {
             overlay.geometry = geometry;
             overlay.magnifier_buffers.clear();
@@ -636,6 +702,11 @@ impl SeatHandler for App {
     ) {
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+            self.relative_pointer = self.pointer.as_ref().and_then(|pointer| {
+                self.relative_pointer_state
+                    .get_relative_pointer(pointer, qh)
+                    .ok()
+            });
         }
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = Some(seat.get_keyboard(qh, KeyboardData));
@@ -652,6 +723,9 @@ impl SeatHandler for App {
         if capability == Capability::Pointer
             && let Some(pointer) = self.pointer.take()
         {
+            if let Some(relative_pointer) = self.relative_pointer.take() {
+                relative_pointer.destroy();
+            }
             pointer.release();
         }
         if capability == Capability::Keyboard
@@ -672,6 +746,8 @@ impl PointerHandler for App {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
+        // Relative movements arrive before the frame they belong to.
+        let moved_relative = std::mem::take(&mut self.moved_relative);
         for event in events {
             if self.outcome.is_some() {
                 return;
@@ -683,22 +759,22 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { serial } => {
                     // Hide the cursor: the magnifier marks the pointer position.
                     pointer.set_cursor(serial, None, 0, 0);
-                    self.hovered = Some(index);
-                    self.pointer_pos = event.position;
-                    self.request_redraw(qh);
+                    self.pointer_reported(qh, index, event.position, moved_relative);
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.hovered = Some(index);
-                    self.pointer_pos = event.position;
-                    self.request_redraw(qh);
+                    self.pointer_reported(qh, index, event.position, moved_relative);
                 }
                 PointerEventKind::Press {
                     button: BTN_LEFT,
                     serial,
                     ..
                 } => {
-                    let screen = &self.screens[index];
-                    let (px, py) = screen.pixel_at(event.position.0, event.position.1);
+                    // Pick the outlined pixel, not the one under the hidden pointer.
+                    let Some(hovered) = self.hovered else {
+                        continue;
+                    };
+                    let screen = &self.screens[hovered];
+                    let (px, py) = screen.pixel_at(self.pointer_pos.0, self.pointer_pos.1);
                     if let Some(color) = screen.shot.get(px, py) {
                         self.finish(Outcome::Picked { color, serial });
                     }
@@ -706,9 +782,42 @@ impl PointerHandler for App {
                 PointerEventKind::Press {
                     button: BTN_RIGHT, ..
                 } => self.finish(Outcome::Cancelled),
+                PointerEventKind::Axis { vertical, .. } => {
+                    let steps =
+                        self.scroll
+                            .add(vertical.value120, vertical.discrete, vertical.absolute);
+                    if vertical.stop {
+                        self.scroll.reset();
+                    }
+                    self.zoom_by(qh, steps);
+                }
                 _ => {}
             }
         }
+    }
+}
+
+impl RelativePointerHandler for App {
+    /// Moves the magnifier, damped when the movement is slow. The compositor
+    /// sends this even when the pointer is stopped by the edge of the screen,
+    /// so the magnifier reaches the edge although it lags behind the pointer.
+    fn relative_pointer_motion(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &ZwpRelativePointerV1,
+        _: &WlPointer,
+        event: RelativeMotionEvent,
+    ) {
+        let Some(hovered) = self.hovered else { return };
+        if self.outcome.is_some() {
+            return;
+        }
+        let slow_gain = motion::slow_gain(magnifier::magnification(self.zoom));
+        let delta = self.slowdown.apply(event.delta, event.utime, slow_gain);
+        let (hovered, position) = screens::move_by(&self.screens, hovered, self.pointer_pos, delta);
+        self.moved_relative = true;
+        self.jump_to(qh, hovered, position);
     }
 }
 

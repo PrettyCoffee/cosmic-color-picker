@@ -1,8 +1,9 @@
 //! cosmic-color-picker: pick a color from the screen on the COSMIC desktop.
 //!
 //! Run it (e.g. from a keyboard shortcut). The screen freezes and a magnifier
-//! follows the pointer. Left click copies the hovered color as `#RRGGBB` and
-//! shows a toast; Escape or right click cancels. While the color is in the
+//! follows the pointer, more slowly when the pointer moves slowly. Scrolling
+//! zooms. Left click copies the hovered color as `#RRGGBB` and shows a toast;
+//! Escape or right click cancels. While the color is in the
 //! clipboard, a tray icon shows it and offers it in other formats.
 
 mod capture;
@@ -10,6 +11,7 @@ mod clipboard;
 mod color;
 mod dbus;
 mod magnifier;
+mod motion;
 mod notify;
 mod overlay;
 mod screens;

@@ -107,6 +107,34 @@ pub fn sample(screens: &[Screen], hovered: usize, px: i32, py: i32) -> Option<u3
         })
 }
 
+/// Moves a position by `delta` logical pixels, across monitor edges if needed.
+///
+/// `pos` is surface-local on screen `hovered`; the result is the new screen
+/// and the position on it. Where there is no monitor, movement stops at the edge.
+pub fn move_by(
+    screens: &[Screen],
+    hovered: usize,
+    pos: (f64, f64),
+    delta: (f64, f64),
+) -> (usize, (f64, f64)) {
+    let (gx, gy) = screens[hovered].to_global(pos.0 + delta.0, pos.1 + delta.1);
+    let index = screens
+        .iter()
+        .position(|s| s.logical.contains(gx, gy))
+        .unwrap_or(hovered);
+    let area = &screens[index].logical;
+    // Stay just inside the far edge, so there is always a pixel at the
+    // position. 1/256 is the precision of Wayland coordinates.
+    let clamp = |v: f64, size: i32| v.min(size as f64 - 1.0 / 256.0).max(0.0);
+    (
+        index,
+        (
+            clamp(gx - area.x as f64, area.w),
+            clamp(gy - area.y as f64, area.h),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +216,31 @@ mod tests {
         assert_eq!(sample(&s, 0, -1, 5), None);
         // Below A.
         assert_eq!(sample(&s, 0, 10, 50), None);
+    }
+
+    #[test]
+    fn move_inside_a_screen() {
+        let s = two_screens();
+        assert_eq!(move_by(&s, 0, (10.0, 10.0), (2.5, -3.0)), (0, (12.5, 7.0)));
+    }
+
+    #[test]
+    fn move_across_the_seam() {
+        let s = two_screens();
+        assert_eq!(move_by(&s, 0, (99.0, 20.0), (3.0, 0.0)), (1, (2.0, 10.0)));
+        assert_eq!(move_by(&s, 1, (2.0, 10.0), (-3.0, 0.0)), (0, (99.0, 20.0)));
+    }
+
+    #[test]
+    fn move_stops_at_outer_edges_and_gaps() {
+        let s = two_screens();
+        assert_eq!(move_by(&s, 0, (5.0, 5.0), (-20.0, -20.0)), (0, (0.0, 0.0)));
+        // Right of A, but above B: stays on A's last pixel column.
+        let (index, (x, y)) = move_by(&s, 0, (99.0, 5.0), (10.0, 0.0));
+        assert_eq!((index, s[0].pixel_at(x, y)), (0, (99, 5)));
+        // Bottom right corner of B: its last physical pixel.
+        let (index, (x, y)) = move_by(&s, 1, (40.0, 40.0), (100.0, 100.0));
+        assert_eq!((index, s[1].pixel_at(x, y)), (1, (74, 74)));
     }
 
     #[test]

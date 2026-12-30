@@ -1,14 +1,16 @@
 //! Draws the round magnifier into a pixel buffer.
 //!
-//! The magnifier shows `CELLS × CELLS` screen pixels around the pointer, each
-//! enlarged into a square cell, with a grid between the cells. The center cell
-//! is the hovered pixel and gets a contrasting outline. Around the grid is a
-//! ring filled with the hovered color.
+//! The magnifier shows the screen pixels around the pointer, each enlarged into
+//! a square cell, with a grid between the cells. The center cell is the hovered
+//! pixel and gets a contrasting outline. Around the grid is a ring filled with
+//! the hovered color. Zooming changes the size of the cells, not of the circle.
 
-/// Number of screen pixels shown across the magnifier. Odd, so one cell is the exact center.
-pub const CELLS: i32 = 15;
-/// Size of one enlarged pixel, in logical pixels.
-const CELL_LOGICAL: f64 = 10.0;
+/// Size of one enlarged pixel at each zoom level, in logical pixels.
+const ZOOM_LEVELS: [f64; 7] = [3.0, 5.0, 7.0, 10.0, 14.0, 20.0, 28.0];
+/// The zoom level at startup.
+pub const DEFAULT_ZOOM: usize = 3;
+/// Number of screen pixels shown across the magnifier at the default zoom.
+const DEFAULT_CELLS: i32 = 15;
 /// Width of the colored ring, in logical pixels.
 const RING_LOGICAL: f64 = 6.0;
 
@@ -16,18 +18,37 @@ const RING_LOGICAL: f64 = 6.0;
 const OUTSIDE_COLOR: u32 = 0x00_2a_2a_2a;
 const GRID_LINE_COLOR: u32 = 0x00_80_80_80;
 const GRID_LINE_ALPHA: f64 = 0.35;
+/// Cells smaller than this (in physical pixels) get no grid lines, because the
+/// lines would cover too much of the picture.
+const GRID_LINE_MIN_CELL: i32 = 6;
 const OUTER_EDGE_ALPHA: f64 = 0.75; // black, outside the ring
 const INNER_EDGE_ALPHA: f64 = 0.75; // white, between ring and grid
 
-/// Sizes in buffer (physical) pixels for one monitor scale.
+/// The zoom level `steps` further in (positive) or out (negative) from `zoom`.
+pub fn zoom_by(zoom: usize, steps: i32) -> usize {
+    zoom.saturating_add_signed(steps as isize)
+        .min(ZOOM_LEVELS.len() - 1)
+}
+
+/// Size of an enlarged pixel compared to the default zoom level.
+pub fn magnification(zoom: usize) -> f64 {
+    ZOOM_LEVELS[zoom] / ZOOM_LEVELS[DEFAULT_ZOOM]
+}
+
+/// Sizes in buffer (physical) pixels for one monitor scale and zoom level.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geometry {
     /// Size of the square magnifier surface in logical pixels.
     pub logical_size: i32,
     /// Width and height of the buffer in physical pixels.
     pub side: i32,
+    /// Diameter of the circle inside the ring in physical pixels.
+    pub diameter: i32,
     /// Size of one cell in physical pixels.
     pub cell: i32,
+    /// Number of cells across the grid. Odd, so one cell is the exact center.
+    /// The grid covers the whole circle, which cuts off its outer cells.
+    pub cells: i32,
     /// Width of the colored ring in physical pixels.
     pub ring: i32,
     /// Width of the thin edge lines in physical pixels.
@@ -35,34 +56,41 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub fn for_scale(scale: f64) -> Geometry {
+    pub fn new(scale: f64, zoom: usize) -> Geometry {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
             1.0
         };
-        let cell = ((CELL_LOGICAL * scale).round() as i32).max(2);
+        let cell_at = |zoom: usize| ((ZOOM_LEVELS[zoom] * scale).round() as i32).max(2);
+        // Independent of the zoom level, so the circle keeps its size.
+        let diameter = DEFAULT_CELLS * cell_at(DEFAULT_ZOOM);
+        let cell = cell_at(zoom);
+        // The smallest odd number of cells that covers the circle.
+        let cells = (diameter as f64 / cell as f64).ceil() as i32 | 1;
         let edge = (scale.round() as i32).max(1);
         let ring = ((RING_LOGICAL * scale).round() as i32).max(2 * edge + 1);
-        // Grid + ring + outer edge on both sides, plus 1 px for antialiasing.
-        let needed = CELLS * cell + 2 * (ring + edge + 1);
+        // Circle + ring + outer edge on both sides, plus 1 px for antialiasing.
+        let needed = diameter + 2 * (ring + edge + 1);
         let logical_size = (needed as f64 / scale).ceil() as i32;
         // round(ceil(n / s) * s) >= n, so the buffer always fits the circle.
         let side = (logical_size as f64 * scale).round() as i32;
         Geometry {
             logical_size,
             side,
+            diameter,
             cell,
+            cells,
             ring,
             edge,
         }
     }
 
     fn grid(&self) -> i32 {
-        CELLS * self.cell
+        self.cells * self.cell
     }
 
-    /// Top-left corner of the grid inside the buffer.
+    /// Top-left corner of the grid inside the buffer. Negative if the grid is larger.
     fn grid_offset(&self) -> i32 {
         (self.side - self.grid()) / 2
     }
@@ -110,14 +138,14 @@ pub fn render(
         "canvas too small"
     );
 
-    let half = CELLS / 2;
+    let half = g.cells / 2;
     let off = g.grid_offset();
     let center = g.center();
     let hovered = sample(0, 0).unwrap_or(OUTSIDE_COLOR);
     let outline = contrast_color(hovered);
     let outline_width = 2 * g.edge;
 
-    let r_grid = g.grid() as f64 / 2.0;
+    let r_grid = g.diameter as f64 / 2.0;
     let r_inner_edge = r_grid + g.edge as f64;
     let r_ring = r_grid + g.ring as f64;
     let r_out = r_ring + g.edge as f64;
@@ -127,12 +155,10 @@ pub fn render(
     let c1 = c0 + g.cell;
 
     // Colors of the visible cells, looked up once per cell instead of per pixel.
-    let mut cells = [[OUTSIDE_COLOR; CELLS as usize]; CELLS as usize];
-    for (j, row) in cells.iter_mut().enumerate() {
-        for (i, cell) in row.iter_mut().enumerate() {
-            *cell = sample(i as i32 - half, j as i32 - half).unwrap_or(OUTSIDE_COLOR);
-        }
-    }
+    let cells: Vec<u32> = (-half..=half)
+        .flat_map(|dy| (-half..=half).map(move |dx| (dx, dy)))
+        .map(|(dx, dy)| sample(dx, dy).unwrap_or(OUTSIDE_COLOR))
+        .collect();
 
     for y in 0..side {
         for x in 0..side {
@@ -165,10 +191,11 @@ pub fn render(
                     let gx = x - off;
                     let gy = y - off;
                     // `cells` is indexed from the top-left cell, not from the center.
-                    let i = gx.div_euclid(g.cell).clamp(0, CELLS - 1) as usize;
-                    let j = gy.div_euclid(g.cell).clamp(0, CELLS - 1) as usize;
-                    let base = cells[j][i];
-                    let on_line = gx.rem_euclid(g.cell) == 0 || gy.rem_euclid(g.cell) == 0;
+                    let i = gx.div_euclid(g.cell).clamp(0, g.cells - 1);
+                    let j = gy.div_euclid(g.cell).clamp(0, g.cells - 1);
+                    let base = cells[(j * g.cells + i) as usize];
+                    let on_line = g.cell >= GRID_LINE_MIN_CELL
+                        && (gx.rem_euclid(g.cell) == 0 || gy.rem_euclid(g.cell) == 0);
                     if on_line {
                         (mix(base, GRID_LINE_COLOR, GRID_LINE_ALPHA), 1.0)
                     } else {
@@ -220,6 +247,8 @@ fn premultiplied(color: u32, alpha: f64) -> u32 {
 mod tests {
     use super::*;
 
+    const SCALES: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+
     fn pixel(canvas: &[u8], g: &Geometry, x: i32, y: i32) -> u32 {
         let i = ((y * g.side + x) * 4) as usize;
         u32::from_le_bytes(canvas[i..i + 4].try_into().unwrap())
@@ -227,7 +256,7 @@ mod tests {
 
     /// Every screen pixel gets a distinct color from its offset.
     fn coded(dx: i32, dy: i32) -> Option<u32> {
-        Some(0x0010_1010 + (((dx + 8) as u32) << 16) + (((dy + 8) as u32) << 8))
+        Some(0x0010_1010 + (((dx + 30) as u32) << 16) + (((dy + 30) as u32) << 8))
     }
 
     fn draw(
@@ -235,7 +264,16 @@ mod tests {
         clip: Option<Clip>,
         sample: impl Fn(i32, i32) -> Option<u32>,
     ) -> (Geometry, Vec<u8>) {
-        let g = Geometry::for_scale(scale);
+        draw_zoomed(scale, DEFAULT_ZOOM, clip, sample)
+    }
+
+    fn draw_zoomed(
+        scale: f64,
+        zoom: usize,
+        clip: Option<Clip>,
+        sample: impl Fn(i32, i32) -> Option<u32>,
+    ) -> (Geometry, Vec<u8>) {
+        let g = Geometry::new(scale, zoom);
         let mut canvas = vec![0xAAu8; (g.side * g.side * 4) as usize];
         render(&mut canvas, &g, clip.unwrap_or(Clip::full(g.side)), sample);
         (g, canvas)
@@ -243,15 +281,60 @@ mod tests {
 
     #[test]
     fn geometry_fits_the_circle_at_common_scales() {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
-            let g = Geometry::for_scale(scale);
-            let needed = CELLS * g.cell + 2 * (g.ring + g.edge + 1);
+        for scale in SCALES {
+            let g = Geometry::new(scale, DEFAULT_ZOOM);
+            assert_eq!(g.cells, DEFAULT_CELLS);
+            assert_eq!(g.grid(), g.diameter);
+            let needed = g.diameter + 2 * (g.ring + g.edge + 1);
             assert!(
                 g.side >= needed,
                 "scale {scale}: side {} < needed {needed}",
                 g.side
             );
             assert!((g.side as f64 - g.logical_size as f64 * scale).abs() <= 0.5);
+        }
+    }
+
+    #[test]
+    fn zoom_changes_the_cells_but_not_the_circle() {
+        for scale in SCALES {
+            let default = Geometry::new(scale, DEFAULT_ZOOM);
+            for zoom in 0..ZOOM_LEVELS.len() {
+                let g = Geometry::new(scale, zoom);
+                assert_eq!(g.side, default.side);
+                assert_eq!(g.logical_size, default.logical_size);
+                assert_eq!(g.diameter, default.diameter);
+                assert_eq!(g.cells % 2, 1);
+                assert!(g.grid() >= g.diameter, "scale {scale}, zoom {zoom}");
+            }
+        }
+        let cells = [0, 1, 2, 3, 4, 5, 6].map(|zoom| Geometry::new(1.0, zoom).cells);
+        assert_eq!(cells, [51, 31, 23, 15, 11, 9, 7]);
+    }
+
+    #[test]
+    fn zoom_stops_at_both_ends() {
+        assert_eq!(zoom_by(DEFAULT_ZOOM, 1), DEFAULT_ZOOM + 1);
+        assert_eq!(zoom_by(DEFAULT_ZOOM, -5), 0);
+        assert_eq!(zoom_by(DEFAULT_ZOOM, 50), ZOOM_LEVELS.len() - 1);
+        assert_eq!(magnification(DEFAULT_ZOOM), 1.0);
+    }
+
+    #[test]
+    fn cells_show_the_right_pixels_at_every_zoom() {
+        for scale in SCALES {
+            for zoom in 0..ZOOM_LEVELS.len() {
+                let (g, canvas) = draw_zoomed(scale, zoom, None, coded);
+                let mid = g.center() as i32;
+                // Not the direct neighbors: the outline covers them when zoomed out.
+                for (dx, dy) in [(0, 0), (2, 0), (-2, 0), (0, 2), (0, -2)] {
+                    assert_eq!(
+                        pixel(&canvas, &g, mid + dx * g.cell, mid + dy * g.cell),
+                        0xff00_0000 | coded(dx, dy).unwrap(),
+                        "scale {scale}, zoom {zoom}, offset {dx},{dy}"
+                    );
+                }
+            }
         }
     }
 
@@ -281,7 +364,7 @@ mod tests {
     fn ring_has_the_hovered_color() {
         let (g, canvas) = draw(1.0, None, |_, _| Some(0x001e_90ff));
         let mid = g.center();
-        let r = CELLS as f64 * g.cell as f64 / 2.0 + g.edge as f64 + 1.5;
+        let r = g.diameter as f64 / 2.0 + g.edge as f64 + 1.5;
         let x = (mid + r) as i32;
         assert_eq!(pixel(&canvas, &g, x, mid as i32), 0xff1e_90ff);
     }
@@ -326,7 +409,7 @@ mod tests {
 
     #[test]
     fn clip_leaves_pixels_transparent() {
-        let g = Geometry::for_scale(1.0);
+        let g = Geometry::new(1.0, DEFAULT_ZOOM);
         let clip = Clip {
             x0: g.side / 2 + 5,
             y0: 0,
