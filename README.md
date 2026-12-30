@@ -12,6 +12,12 @@ When you run it, every monitor freezes and a round magnifier follows the pointer
 
 After a copy, a small background process keeps the color in the clipboard. Wayland requires this, because the clipboard content belongs to the program that copied it. The background process exits as soon as anything else is copied.
 
+### Tray icon
+
+While the color is in the clipboard, the panel shows a tray icon filled with it. Click the icon to open a menu with a swatch and the color as hex, RGB and HSL. Click a value to put that format into the clipboard instead. The check mark shows the current one.
+
+The icon disappears when anything else is copied. The next pick always copies hex again.
+
 ## Build
 
 You need Rust (via [rustup](https://rustup.rs)). No system packages are needed.
@@ -32,6 +38,8 @@ COSMIC Settings → Input devices → Keyboard → View and customize shortcuts 
 ## Requirements
 
 The compositor must support `wlr-layer-shell`, `ext-image-copy-capture-v1` and `wp-viewporter`. COSMIC (`cosmic-comp`) supports all three. Notifications go to whichever notification service is running (on COSMIC, `cosmic-notifications`). Do Not Disturb hides them; the copy still works.
+
+The tray icon needs a panel with a system tray (on COSMIC, the "Notifications Tray" applet). Without one there is no icon, but the copy still works.
 
 ## Development
 

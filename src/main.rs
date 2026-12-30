@@ -2,15 +2,21 @@
 //!
 //! Run it (e.g. from a keyboard shortcut). The screen freezes and a magnifier
 //! follows the pointer. Left click copies the hovered color as `#RRGGBB` and
-//! shows a toast; Escape or right click cancels.
+//! shows a toast; Escape or right click cancels. While the color is in the
+//! clipboard, a tray icon shows it and offers it in other formats.
 
 mod capture;
 mod clipboard;
+mod color;
+mod dbus;
 mod magnifier;
 mod notify;
 mod overlay;
 mod screens;
+mod swatch;
+mod tray;
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
@@ -84,6 +90,11 @@ fn run() -> Result<()> {
             clipboard::exit_parent();
         }
         Forked::Child => {
+            // The tray icon is optional: without it, the clipboard still works.
+            // No eprintln: it panics if the terminal has been closed.
+            if let Err(e) = tray::spawn(color, app.clipboard_text()) {
+                let _ = writeln!(std::io::stderr(), "cosmic-color-picker: tray icon: {e}");
+            }
             while !app.clipboard_lost {
                 queue.blocking_dispatch(&mut app)?;
             }

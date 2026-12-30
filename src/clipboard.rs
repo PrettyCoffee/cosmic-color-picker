@@ -14,11 +14,6 @@ pub const MIME_TYPES: [&str; 5] = [
     "TEXT",
 ];
 
-/// `0x00RRGGBB` → `#RRGGBB`.
-pub fn format_hex(color: u32) -> String {
-    format!("#{:06X}", color & 0x00ff_ffff)
-}
-
 /// Which side of [`daemonize`] we're on.
 pub enum Forked {
     /// The original process. It must not touch the Wayland connection any
@@ -51,16 +46,4 @@ pub fn daemonize() -> std::io::Result<Forked> {
 pub fn exit_parent() -> ! {
     // SAFETY: `_exit` ends the process immediately; nothing is touched afterwards.
     unsafe { libc::_exit(0) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_is_uppercase_with_hash() {
-        assert_eq!(format_hex(0x001e_90ff), "#1E90FF");
-        assert_eq!(format_hex(0x0000_0000), "#000000");
-        assert_eq!(format_hex(0xff12_3456), "#123456");
-    }
 }

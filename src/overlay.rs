@@ -1,6 +1,7 @@
 //! The full-screen overlay on every monitor, the magnifier, input and clipboard.
 
 use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -56,6 +57,7 @@ use wayland_protocols::wp::viewporter::client::{
 };
 
 use crate::clipboard;
+use crate::color::format_hex;
 use crate::magnifier::{self, Clip, Geometry};
 use crate::screens::{self, Rect, Screen};
 
@@ -103,7 +105,8 @@ pub struct App {
 
     pub outcome: Option<Outcome>,
     clipboard_source: Option<CopyPasteSource>,
-    clipboard_text: String,
+    /// What the next paste gets. The tray menu changes it to switch the format.
+    clipboard_text: Arc<Mutex<String>>,
     /// Another app took over the clipboard; the background process can end.
     pub clipboard_lost: bool,
 }
@@ -169,7 +172,7 @@ impl App {
             last_draw: Instant::now(),
             outcome: None,
             clipboard_source: None,
-            clipboard_text: String::new(),
+            clipboard_text: Arc::default(),
             clipboard_lost: false,
         })
     }
@@ -309,9 +312,14 @@ impl App {
             .data_device_manager
             .create_copy_paste_source(qh, clipboard::MIME_TYPES);
         source.set_selection(device, serial);
-        self.clipboard_text = clipboard::format_hex(color);
+        self.clipboard_text = Arc::new(Mutex::new(format_hex(color)));
         self.clipboard_source = Some(source);
         Ok(())
+    }
+
+    /// The text being served, shared with the tray menu.
+    pub fn clipboard_text(&self) -> Arc<Mutex<String>> {
+        Arc::clone(&self.clipboard_text)
     }
 
     /// Removes all overlays from the screen.
@@ -765,8 +773,13 @@ impl DataSourceHandler for App {
         _: String,
         mut fd: WritePipe,
     ) {
+        let text = self
+            .clipboard_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         // Errors (e.g. the other app closed the pipe early) only affect that one paste.
-        let _ = fd.write_all(self.clipboard_text.as_bytes());
+        let _ = fd.write_all(text.as_bytes());
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {

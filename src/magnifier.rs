@@ -192,7 +192,7 @@ fn contrast_color(color: u32) -> u32 {
     }
 }
 
-fn channels(color: u32) -> (f64, f64, f64) {
+pub(crate) fn channels(color: u32) -> (f64, f64, f64) {
     (
         ((color >> 16) & 0xff) as f64,
         ((color >> 8) & 0xff) as f64,
@@ -201,7 +201,7 @@ fn channels(color: u32) -> (f64, f64, f64) {
 }
 
 /// `over` painted with `alpha` on top of `base`.
-fn mix(base: u32, over: u32, alpha: f64) -> u32 {
+pub(crate) fn mix(base: u32, over: u32, alpha: f64) -> u32 {
     let (br, bg, bb) = channels(base);
     let (or, og, ob) = channels(over);
     let m = |b: f64, o: f64| (b + (o - b) * alpha).round() as u32;
